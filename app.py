@@ -964,7 +964,7 @@ def create_stamp(user, vendor, cc, gl, coding_date, page_w, page_h, rotation=0,
     Proden's GL-dependent AMOUNT/BACKUP line.
 
     box=False skips the bordered/filled rectangle and draws text_color text
-    directly at `geometry` instead — used for the folio reference, which
+    directly at `geometry` instead — used for the voucher reference, which
     goes next to the coding stamp as plain text rather than its own box
     (matching how it used to be handwritten there).
     """
@@ -1080,7 +1080,7 @@ def _already_coded(pdf_bytes: bytes) -> bool:
 def _coding_geometry_for_kind(kind: str) -> tuple:
     """The (x, y_top, w, h) box geometry create_stamp used for this
     invoice's original coding stamp, by supplier — needed to anchor the
-    folio reference text next to it."""
+    voucher reference text next to it."""
     if kind == "bourret":
         return BOURRET_STAMP_GEOMETRY
     if kind == "proden":
@@ -1090,25 +1090,33 @@ def _coding_geometry_for_kind(kind: str) -> tuple:
 
 
 def _already_has_folio(pdf_bytes: bytes) -> bool:
-    """True if page 1 already carries a 'FOLIO:' reference, so re-running
-    folio assignment doesn't stamp the same invoice twice."""
+    """True if page 1 already carries a voucher reference — 'VOUCHER: <session>-<n>'
+    or the older 'FOLIO: …' wording — so re-running voucher assignment
+    doesn't stamp the same invoice twice."""
     try:
         with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
             text = pdf.pages[0].extract_text() or ""
     except Exception:
         return False
-    return "FOLIO:" in text.upper()
+    upper = text.upper()
+    # The stamp prints "VOUCHER:" on its own line (number below it), and the
+    # text extractor can interleave that with the coding-stamp lines, so
+    # look for the label as a line by itself (or followed by the number).
+    return ("FOLIO:" in upper
+            or re.search(r"(?m)^\s*VOUCHER:\s*(\d+-\d+)?\s*$", upper) is not None)
 
 
 def apply_folio_stamp(pdf_bytes: bytes, folio: str, kind: str = "atlantic") -> bytes:
     """
-    Writes the assigned folio (e.g. "26103011-67" = session + voucher, from
+    Writes the assigned voucher (e.g. "26103011-67" = session + voucher no., from
     the A/P Voucher Audit Listing) as plain black text right next to the
     existing red coding-stamp box — the same spot it used to be handwritten,
-    now automated by the Invoice Summary & Folio module.
+    now automated by the Invoice Summary & Voucher module.
     """
     sx, sy_top, sw, sh = _coding_geometry_for_kind(kind)
-    folio_geometry = (sx + sw + 8, sy_top, 150, 20)
+    # Two lines ("VOUCHER:" / number) keep it narrow enough not to run into
+    # table lines next to the stamp (e.g. Bourret's weight column).
+    folio_geometry = (sx + sw + 8, sy_top, 150, 34)
     reader = PdfReader(BytesIO(pdf_bytes))
     page = reader.pages[0]
     pw = float(page.mediabox.width)
@@ -1116,7 +1124,7 @@ def apply_folio_stamp(pdf_bytes: bytes, folio: str, kind: str = "atlantic") -> b
     rotation = int(page.get("/Rotate", 0) or 0)
     stamp_bytes = create_stamp(
         None, None, None, None, None, pw, ph, rotation,
-        geometry=folio_geometry, lines_override=[f"FOLIO: {folio}"],
+        geometry=folio_geometry, lines_override=["VOUCHER:", folio],
         box=False, text_color=(0.0, 0.0, 0.0),
     )
     return stamp_pdf(pdf_bytes, stamp_bytes)
@@ -1654,7 +1662,7 @@ def parse_audit_report(pdf_bytes: bytes) -> tuple:
 
     Returns (records, session_no) — session_no is the report's "(Session:
     26103011)" header value (a string, e.g. "26103011"), used elsewhere to
-    build a voucher's full folio ("<session>-<voucher>"); None if not found.
+    build a voucher's full voucher reference ("<session>-<voucher>"); None if not found.
     """
     records = {}
     session_no = None
@@ -1989,6 +1997,142 @@ def extract_invoice_amounts(pdf_bytes: bytes) -> dict:
     return result
 
 
+def _page1_text_with_ocr(pdf_bytes: bytes) -> str:
+    """Page-1 text, falling back to OCR when the text layer is (nearly)
+    empty — the same peek Assign Voucher and AP Audit use to tell suppliers
+    apart."""
+    with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
+        text = pdf.pages[0].extract_text() or ""
+    if len(text.strip()) < 200 and OCR_AVAILABLE:
+        ocr_text = _ocr_page1_best(pdf_bytes)
+        if len(ocr_text.strip()) > len(text.strip()):
+            text = ocr_text
+    return text
+
+
+def _word_rows_text(pdf_bytes: bytes) -> list:
+    """Page-1 words regrouped into visual rows (left to right), so a label
+    and its amount stay on one line even where plain extract_text()
+    interleaves a two-column layout (Bourret)."""
+    with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
+        words = pdf.pages[0].extract_words(x_tolerance=3, y_tolerance=3)
+    rows: dict = {}
+    for w in words:
+        rows.setdefault(round(w["top"] / 4) * 4, []).append(w)
+    return [" ".join(w["text"] for w in sorted(rows[k], key=lambda w: w["x0"]))
+            for k in sorted(rows)]
+
+
+def _summary_amounts_from_lines(lines: list) -> dict:
+    """Net / GST / QST / total from labelled lines (French or English
+    labels). The amount is the LAST 2-decimal number on the line, since
+    labels like 'TPS 5%' or a tax registration number come before it."""
+    out = {"net": None, "gst": None, "qst": None, "total": None}
+    for line in lines:
+        upper = line.upper()
+        amounts = re.findall(r'(?<![\d.])(\d{1,3}(?:[ ,]\d{3})*\.\d{2}|\d+\.\d{2})(?![\d%])', line)
+        if not amounts:
+            continue
+        val = float(re.sub(r"[ ,]", "", amounts[-1]))
+        if re.search(r'\bSUB\s*-?\s*TOTAL\b|\bSOUS\s*-?\s*TOTAL\b', upper):
+            if out["net"] is None:
+                out["net"] = val
+        elif re.search(r'\bGST\b|\bTPS\b|G\.S\.T|T\.P\.S', upper):
+            out["gst"] = val if out["gst"] is None else out["gst"]
+        elif re.search(r'\bQST\b|\bTVQ\b|Q\.S\.T|T\.V\.Q', upper):
+            out["qst"] = val if out["qst"] is None else out["qst"]
+        elif re.search(r'^\s*TOTAL\b', upper):
+            out["total"] = val
+    return out
+
+
+def _complete_amounts(result: dict) -> None:
+    """Fill a missing net/GST/QST/total from the other three, round, and
+    flag (in result['error']) amounts that don't add up."""
+    n, g, q, t = (result.get(k) for k in ("net", "gst", "qst", "total"))
+    if t is None and None not in (n, g, q):
+        result["total"] = n + g + q
+    elif n is None and None not in (t, g, q):
+        result["net"] = t - g - q
+    elif q is None and None not in (n, g, t):
+        result["qst"] = t - n - g
+    elif g is None and None not in (n, q, t):
+        result["gst"] = t - n - q
+    for k in ("net", "gst", "qst", "total"):
+        if result.get(k) is not None:
+            result[k] = round(result[k], 2)
+    n, g, q, t = (result.get(k) for k in ("net", "gst", "qst", "total"))
+    if None not in (n, g, q, t) and abs(n + g + q - t) > 0.02:
+        msg = f"Net + GST + QST ({n + g + q:.2f}) ≠ Total ({t:.2f}) — check the PDF"
+        result["error"] = f"{result['error']}; {msg}" if result.get("error") else msg
+
+
+def _blank_summary() -> dict:
+    return {
+        "invoice_no": None, "vendor": None, "date": None, "po": None, "bol": None,
+        "gl": None, "qty": None, "unit_price": None, "net": None, "gst": None, "qst": None, "total": None,
+        "error": None,
+    }
+
+
+def _extract_proden_summary(pdf_bytes: bytes, text: str) -> dict:
+    """Invoice Summary row for a Les Entreprises Proden invoice. Vendor is
+    fixed (or read off the Proden Coding stamp), GL comes from that stamp,
+    PO is the 'Bon de commande'; bill of lading / qty / unit price don't
+    apply to Proden."""
+    result = _blank_summary()
+    try:
+        if not text.strip():
+            text, _ = _proden_get_text(pdf_bytes)
+        fields = _proden_parse_fields_from_text(text)
+        result["invoice_no"] = fields["invoice_no"]
+        result["date"]       = fields["invoice_date"]
+        m = re.search(r"Bon\s+de\s+commande\s*:?\s*([A-Z0-9][A-Z0-9-]{3,})", text, re.IGNORECASE)
+        if m:
+            result["po"] = m.group(1).upper()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        result.update(_summary_amounts_from_lines(lines))
+        if fields["total"] is not None:
+            result["total"] = fields["total"]
+        m = re.search(r"Sous\s*-?\s*total\s+([\d,]+\.\d{2})", text, re.IGNORECASE)
+        if m:
+            result["net"] = float(m.group(1).replace(",", ""))
+        stamp = _parse_coding_stamp(pdf_bytes)
+        result["vendor"] = stamp.get("vendor") or PRODEN_VENDOR
+        result["gl"]     = stamp.get("gl")
+        _complete_amounts(result)
+    except Exception as e:
+        result["error"] = str(e)
+    return result
+
+
+def _extract_bourret_summary(pdf_bytes: bytes, text: str) -> dict:
+    """Invoice Summary row for a Transport Bourret invoice. Vendor is fixed
+    (or read off the Bourret Coding stamp), GL comes from that stamp, and
+    the POD number goes in the Bill of Lading column."""
+    result = _blank_summary()
+    try:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        result["invoice_no"], result["bol"] = _bourret_extract_ids(lines)
+        result["date"] = _bourret_extract_invoice_date(lines)
+        try:
+            row_lines = _word_rows_text(pdf_bytes)
+        except Exception:
+            row_lines = []
+        amts = _summary_amounts_from_lines(row_lines or lines)
+        result.update(amts)
+        total = _bourret_extract_total(pdf_bytes)
+        if total is not None:
+            result["total"] = total
+        stamp = _parse_coding_stamp(pdf_bytes)
+        result["vendor"] = stamp.get("vendor") or BOURRET_VENDOR
+        result["gl"]     = stamp.get("gl")
+        _complete_amounts(result)
+    except Exception as e:
+        result["error"] = str(e)
+    return result
+
+
 def extract_invoice_summary(pdf_bytes: bytes, filename: str = "") -> dict:
     """
     Extract everything the Invoice Summary module needs for manual data
@@ -2003,11 +2147,18 @@ def extract_invoice_summary(pdf_bytes: bytes, filename: str = "") -> dict:
     missing a direct label match is derived from the other two once GST is
     known, the same fallback extract_invoice_amounts relies on.
     """
-    result = {
-        "invoice_no": None, "vendor": None, "date": None, "po": None, "bol": None,
-        "gl": None, "qty": None, "unit_price": None, "net": None, "gst": None, "qst": None, "total": None,
-        "error": None,
-    }
+    # Proden and Bourret invoices have their own layouts — detect and hand off.
+    try:
+        peek = _page1_text_with_ocr(pdf_bytes)
+    except Exception:
+        peek = ""
+    kind = _detect_invoice_kind(peek)
+    if kind == "proden":
+        return _extract_proden_summary(pdf_bytes, peek)
+    if kind == "bourret":
+        return _extract_bourret_summary(pdf_bytes, peek)
+
+    result = _blank_summary()
     try:
         inv_data = extract_invoice_data(pdf_bytes, filename)
         result["invoice_no"] = inv_data.get("invoice_no")
@@ -2868,7 +3019,7 @@ MODULES = [
     {"key": "bourretcoding", "icon": "🧾", "label": "Bourret Coding", "desc": "Bulk-code Transport Bourret invoices (fixed vendor, choose GL & CC)."},
     {"key": "prodencoding", "icon": "📑", "label": "Proden Coding", "desc": "Bulk-code Les Entreprises Proden invoices (fixed vendor, choose GL)."},
     {"key": "couru",    "icon": "📊", "label": "Couru Code",        "desc": "Extract coding data for Couru entry."},
-    {"key": "invsummary", "icon": "📝", "label": "Invoice Summary & Folio", "desc": "Excel summary for manual entry, then stamp the assigned folio from the audit report."},
+    {"key": "invsummary", "icon": "📝", "label": "Invoice Summary & Voucher", "desc": "Excel summary for manual entry (Atlantic, Proden, Bourret), then stamp the assigned voucher from the audit report."},
     {"key": "audit",    "icon": "🔍", "label": "AP Audit",          "desc": "Validate the A/P voucher audit listing."},
     {"key": "recon",    "icon": "🧮", "label": "Statement Reconciliation", "desc": "Reconcile Atlantic's statement against the system and invoice copies."},
     {"key": "monthend", "icon": "📒", "label": "Month-end 112-000", "desc": "Fill the 112-000 summary, build the Couru list and flag differences from the monthly classeur."},
@@ -4837,24 +4988,26 @@ if active_module == "audit":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB — INVOICE SUMMARY & FOLIO
+# TAB — INVOICE SUMMARY & VOUCHER
 # ══════════════════════════════════════════════════════════════════════════════
 if active_module == "invsummary":
-    st.subheader("📝 Invoice Summary & Folio")
+    st.subheader("📝 Invoice Summary & Voucher")
     st.markdown(
-        "Two steps for Atlantic invoices, so you never have to open a PDF to key "
-        "it into the system:\n\n"
-        "1. **Excel Summary** — upload the coded invoices and get an Excel with "
-        "vendor, invoice number, date, PO, bill of lading, unit price, net, GST, QST and total, ready "
-        "to copy into the system.\n"
-        "2. **Assign Folio** — once those invoices are entered and you've exported "
+        "Two steps for **Atlantic**, **Proden** and **Bourret** invoices, so you never "
+        "have to open a PDF to key it into the system:\n\n"
+        "1. **Excel Summary** — upload the coded invoices (suppliers can be mixed; each "
+        "one is detected automatically) and get an Excel with vendor, invoice number, "
+        "date, PO, bill of lading, unit price, net, GST, QST and total, ready to copy "
+        "into the system. For Bourret the *Bill of Lading* column shows the POD number; "
+        "for Proden the *PO* is the 'Bon de commande'.\n"
+        "2. **Assign Voucher** — once those invoices are entered and you've exported "
         "the **A/P Voucher Audit Listing**, upload the same invoices plus that "
-        "report here. Each invoice is matched by number and its folio "
+        "report here. Each invoice is matched by number and its voucher "
         "(`<session>-<voucher>`) is stamped on automatically, next to the coding "
         "stamp — no more writing it in by hand."
     )
 
-    tab_summary, tab_folio = st.tabs(["📊 Excel Summary", "🏷️ Assign Folio"])
+    tab_summary, tab_folio = st.tabs(["📊 Excel Summary", "🏷️ Assign Voucher"])
 
     # ── Excel Summary ──────────────────────────────────────────────────────
     with tab_summary:
@@ -4864,7 +5017,7 @@ if active_module == "invsummary":
         col_up, col_clear = st.columns([5, 1])
         with col_up:
             summary_files = st.file_uploader(
-                "Drag or select one or more Atlantic invoice PDFs",
+                "Drag or select invoice PDFs (Atlantic, Proden or Bourret)",
                 type=["pdf"],
                 accept_multiple_files=True,
                 key=f"invsummary_uploader_{st.session_state.invsummary_upload_key}",
@@ -4959,12 +5112,12 @@ if active_module == "invsummary":
                     key="invsummary_dl",
                 )
 
-    # ── Assign Folio ───────────────────────────────────────────────────────
+    # ── Assign Voucher ───────────────────────────────────────────────────────
     with tab_folio:
         st.markdown(
             "Upload the **coded invoices** (any supplier) and the **A/P Voucher "
             "Audit Listing** they were posted under. Matched invoices get their "
-            "folio stamped automatically; anything not yet in the report is left "
+            "voucher stamped automatically; anything not yet in the report is left "
             "untouched so you can try again once it's posted."
         )
         col_inv_up, col_rpt_up = st.columns(2)
@@ -4988,7 +5141,7 @@ if active_module == "invsummary":
         col_run_f, col_clr_f, _ = st.columns([2, 2, 5])
         with col_run_f:
             run_folio = st.button(
-                "🏷️ Assign Folios", type="primary", use_container_width=True,
+                "🏷️ Assign Vouchers", type="primary", use_container_width=True,
                 disabled=not (folio_inv_files and folio_report_file),
             )
         with col_clr_f:
@@ -5003,7 +5156,7 @@ if active_module == "invsummary":
             if not session_no:
                 st.error(
                     "⚠️ Could not find the report's session number (the "
-                    "\"(Session: ...)\" header) — can't build the folio without "
+                    "\"(Session: ...)\" header) — can't build the voucher without "
                     "it. Please verify this is the correct A/P Voucher Audit Listing."
                 )
             else:
@@ -5035,7 +5188,7 @@ if active_module == "invsummary":
                         continue
                     if _already_has_folio(raw):
                         skipped.append({"filename": f.name, "invoice_no": invoice_no,
-                                         "reason": "already has a folio stamped"})
+                                         "reason": "already has a voucher stamped"})
                         continue
 
                     folio = f"{session_no}-{rec['voucher']}"
@@ -5066,7 +5219,7 @@ if active_module == "invsummary":
             with c1:
                 st.markdown(
                     f"<div class='stat-box'><div class='stat-num green'>{len(folio_results)}</div>"
-                    f"<div class='stat-lbl'>Folios assigned</div></div>",
+                    f"<div class='stat-lbl'>Vouchers assigned</div></div>",
                     unsafe_allow_html=True,
                 )
             with c2:
@@ -5080,7 +5233,7 @@ if active_module == "invsummary":
                 col_c = "amber" if folio_skipped else "green"
                 st.markdown(
                     f"<div class='stat-box'><div class='stat-num {col_c}'>{len(folio_skipped or [])}</div>"
-                    f"<div class='stat-lbl'>Already had a folio</div></div>",
+                    f"<div class='stat-lbl'>Already had a voucher</div></div>",
                     unsafe_allow_html=True,
                 )
 
@@ -5103,7 +5256,7 @@ if active_module == "invsummary":
                     st.download_button(
                         f"⬇️ Download ZIP ({len(folio_results)}) — {len(zip_bytes) / 1_048_576:.1f} MB",
                         data=zip_bytes,
-                        file_name=f"folio_assigned_{date.today().strftime('%Y%m%d')}.zip",
+                        file_name=f"voucher_assigned_{date.today().strftime('%Y%m%d')}.zip",
                         mime="application/zip",
                         type="primary",
                         key="folio_zip_dl_ready",
@@ -5119,7 +5272,7 @@ if active_module == "invsummary":
                 sel = st.session_state.get("folio_dl_selected")
                 if sel is not None and sel < len(folio_results):
                     item = folio_results[sel]
-                    st.success(f"✅ Ready: **{item['filename']}** — folio `{item['folio']}`")
+                    st.success(f"✅ Ready: **{item['filename']}** — voucher `{item['folio']}`")
                     st.download_button(
                         f"⬇️ Download {item['filename']}",
                         data=item["pdf_bytes"],
@@ -5135,7 +5288,7 @@ if active_module == "invsummary":
                     with col1:
                         st.markdown(
                             f"📄 **{item['filename']}**&nbsp;&nbsp;|&nbsp;&nbsp;"
-                            f"Folio: <code>{item['folio']}</code>",
+                            f"Voucher: <code>{item['folio']}</code>",
                             unsafe_allow_html=True,
                         )
                     with col2:
