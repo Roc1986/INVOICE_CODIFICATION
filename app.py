@@ -1099,7 +1099,11 @@ def _already_has_folio(pdf_bytes: bytes) -> bool:
     except Exception:
         return False
     upper = text.upper()
-    return "FOLIO:" in upper or re.search(r"VOUCHER:\s*\d+-\d+", upper) is not None
+    # The stamp prints "VOUCHER:" on its own line (number below it), and the
+    # text extractor can interleave that with the coding-stamp lines, so
+    # look for the label as a line by itself (or followed by the number).
+    return ("FOLIO:" in upper
+            or re.search(r"(?m)^\s*VOUCHER:\s*(\d+-\d+)?\s*$", upper) is not None)
 
 
 def apply_folio_stamp(pdf_bytes: bytes, folio: str, kind: str = "atlantic") -> bytes:
@@ -1110,7 +1114,9 @@ def apply_folio_stamp(pdf_bytes: bytes, folio: str, kind: str = "atlantic") -> b
     now automated by the Invoice Summary & Voucher module.
     """
     sx, sy_top, sw, sh = _coding_geometry_for_kind(kind)
-    folio_geometry = (sx + sw + 8, sy_top, 150, 20)
+    # Two lines ("VOUCHER:" / number) keep it narrow enough not to run into
+    # table lines next to the stamp (e.g. Bourret's weight column).
+    folio_geometry = (sx + sw + 8, sy_top, 150, 34)
     reader = PdfReader(BytesIO(pdf_bytes))
     page = reader.pages[0]
     pw = float(page.mediabox.width)
@@ -1118,7 +1124,7 @@ def apply_folio_stamp(pdf_bytes: bytes, folio: str, kind: str = "atlantic") -> b
     rotation = int(page.get("/Rotate", 0) or 0)
     stamp_bytes = create_stamp(
         None, None, None, None, None, pw, ph, rotation,
-        geometry=folio_geometry, lines_override=[f"VOUCHER: {folio}"],
+        geometry=folio_geometry, lines_override=["VOUCHER:", folio],
         box=False, text_color=(0.0, 0.0, 0.0),
     )
     return stamp_pdf(pdf_bytes, stamp_bytes)
@@ -2071,8 +2077,9 @@ def _blank_summary() -> dict:
 
 def _extract_proden_summary(pdf_bytes: bytes, text: str) -> dict:
     """Invoice Summary row for a Les Entreprises Proden invoice. Vendor is
-    fixed (or read off the Proden Coding stamp), GL comes from that stamp;
-    PO / bill of lading / qty / unit price don't apply to Proden."""
+    fixed (or read off the Proden Coding stamp), GL comes from that stamp,
+    PO is the 'Bon de commande'; bill of lading / qty / unit price don't
+    apply to Proden."""
     result = _blank_summary()
     try:
         if not text.strip():
@@ -2080,6 +2087,9 @@ def _extract_proden_summary(pdf_bytes: bytes, text: str) -> dict:
         fields = _proden_parse_fields_from_text(text)
         result["invoice_no"] = fields["invoice_no"]
         result["date"]       = fields["invoice_date"]
+        m = re.search(r"Bon\s+de\s+commande\s*:?\s*([A-Z0-9][A-Z0-9-]{3,})", text, re.IGNORECASE)
+        if m:
+            result["po"] = m.group(1).upper()
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         result.update(_summary_amounts_from_lines(lines))
         if fields["total"] is not None:
@@ -4989,7 +4999,7 @@ if active_module == "invsummary":
         "one is detected automatically) and get an Excel with vendor, invoice number, "
         "date, PO, bill of lading, unit price, net, GST, QST and total, ready to copy "
         "into the system. For Bourret the *Bill of Lading* column shows the POD number; "
-        "PO, qty and unit price apply to Atlantic only.\n"
+        "for Proden the *PO* is the 'Bon de commande'.\n"
         "2. **Assign Voucher** — once those invoices are entered and you've exported "
         "the **A/P Voucher Audit Listing**, upload the same invoices plus that "
         "report here. Each invoice is matched by number and its voucher "
