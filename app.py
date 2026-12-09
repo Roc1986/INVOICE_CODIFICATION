@@ -2479,6 +2479,23 @@ def parse_bourret_statement(filename: str, file_bytes: bytes) -> tuple:
     raise ValueError("Only PDF statements are supported for Transport Bourret right now.")
 
 
+_RECON_STATEMENT_DATE_PAT = re.compile(r'\bDate\s*:\s*(\d{1,2})/(\d{1,2})/(\d{4})')
+
+
+def _recon_find_statement_date(text: str) -> "date | None":
+    """Find the 'Date : dd/mm/yyyy' as-of date printed in a Proden-style
+    statement header. It's the cut-off the vendor aged the statement at, used
+    to decide which system invoices *should* have appeared on it."""
+    m = _RECON_STATEMENT_DATE_PAT.search(text)
+    if not m:
+        return None
+    d, mth, y = (int(x) for x in m.groups())
+    try:
+        return date(y, mth, d)
+    except ValueError:
+        return None
+
+
 def parse_proden_statement_pdf(pdf_bytes: bytes) -> tuple:
     """
     Parse a Les Entreprises Proden 'État de compte' aging PDF.
@@ -2493,11 +2510,16 @@ def parse_proden_statement_pdf(pdf_bytes: bytes) -> tuple:
     The footer totals row has 5 numbers: a grand total followed by the four
     bucket subtotals; the grand total is used for the statement-total
     sanity check.
+    Credit notes have no PO# and a negative amount, e.g.
+      Nov-19-26 310427 0 / 11 -57.49
+    Returns (records, grand_total, statement_date) — statement_date is the
+    header's 'Date : dd/mm/yyyy' (None if not found).
     """
     records = []
     grand_total = None
+    statement_date = None
     line_pat = re.compile(
-        r'^([A-Za-z]{3}-\d{2}-\d{2})\s+(\d{5,7})\s+(\S+)\s+\d+\s*/\s*\d+\s+([\d,]+\.\d{2})\s*$'
+        r'^([A-Za-z]{3}-\d{2}-\d{2})\s+(\d{5,7})\s+(?:(\S+)\s+)?\d+\s*/\s*\d+\s+(-?[\d,]+\.\d{2})\s*$'
     )
     total_pat = re.compile(
         r'^([\d,]+\.\d{2})\s+[\d,]+\.\d{2}\s+[\d,]+\.\d{2}\s+[\d,]+\.\d{2}\s+[\d,]+\.\d{2}\s*$'
@@ -2505,6 +2527,8 @@ def parse_proden_statement_pdf(pdf_bytes: bytes) -> tuple:
     with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
             text = page.extract_text() or ""
+            if statement_date is None:
+                statement_date = _recon_find_statement_date(text)
             for line in text.splitlines():
                 line = line.strip()
                 if grand_total is None:
@@ -2522,14 +2546,14 @@ def parse_proden_statement_pdf(pdf_bytes: bytes) -> tuple:
                     inv_date = None
                 records.append({
                     "invoice_no": inv_no,
-                    "type":       None,
+                    "type":       "Credit" if amount_str.startswith("-") else None,
                     "po_ref":     po_ref,
                     "invoice_date": inv_date,
                     "amount":     _recon_parse_amount(amount_str),
                     "balance":    None,
                     "day":        None,
                 })
-    return records, grand_total
+    return records, grand_total, statement_date
 
 
 def parse_proden_statement(filename: str, file_bytes: bytes) -> tuple:
@@ -2556,11 +2580,14 @@ def parse_distribution_proden_statement_pdf(pdf_bytes: bytes) -> tuple:
     a reconciliation is normally built from several of these PDFs (one per
     branch) parsed and combined by the caller before matching against a
     single system extract.
+    Like Proden, credit notes may have no PO# and a negative amount.
+    Returns (records, grand_total, statement_date).
     """
     records = []
     grand_total = None
+    statement_date = None
     line_pat = re.compile(
-        r'^([A-Za-z]{3}-\d{2}-\d{2})\s+(\d{5,7})\s+(.+?)\s+\d+\s*/\s*\d+\s+([\d,]+\.\d{2})\s*$'
+        r'^([A-Za-z]{3}-\d{2}-\d{2})\s+(\d{5,7})\s+(?:(.+?)\s+)?\d+\s*/\s*\d+\s+(-?[\d,]+\.\d{2})\s*$'
     )
     total_pat = re.compile(
         r'^([\d,]+\.\d{2})\s+[\d,]+\.\d{2}\s+[\d,]+\.\d{2}\s+[\d,]+\.\d{2}\s+[\d,]+\.\d{2}\s*$'
@@ -2568,6 +2595,8 @@ def parse_distribution_proden_statement_pdf(pdf_bytes: bytes) -> tuple:
     with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
             text = page.extract_text() or ""
+            if statement_date is None:
+                statement_date = _recon_find_statement_date(text)
             for line in text.splitlines():
                 line = line.strip()
                 if grand_total is None:
@@ -2585,14 +2614,14 @@ def parse_distribution_proden_statement_pdf(pdf_bytes: bytes) -> tuple:
                     inv_date = None
                 records.append({
                     "invoice_no": str(int(inv_no)),
-                    "type":       None,
-                    "po_ref":     re.sub(r'\s+', '', po_ref),
+                    "type":       "Credit" if amount_str.startswith("-") else None,
+                    "po_ref":     re.sub(r'\s+', '', po_ref) if po_ref else None,
                     "invoice_date": inv_date,
                     "amount":     _recon_parse_amount(amount_str),
                     "balance":    None,
                     "day":        None,
                 })
-    return records, grand_total
+    return records, grand_total, statement_date
 
 
 def parse_distribution_proden_statement(filename: str, file_bytes: bytes) -> tuple:
@@ -2671,11 +2700,32 @@ def parse_pyrogaz_statement(filename: str, file_bytes: bytes) -> tuple:
     raise ValueError("Only PDF statements are supported for Pyrogaz right now.")
 
 
+def _recon_to_date(raw) -> "date | None":
+    """Coerce a system-extract date cell to a date: it may be a real
+    datetime, an Excel serial number (paymentdate comes out as e.g. 46339.0)
+    or text."""
+    if raw is None or (not isinstance(raw, str) and pd.isna(raw)):
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, (int, float)):
+        if 20000 < raw < 80000:   # plausible Excel serial (1954–2119)
+            return date(1899, 12, 30) + timedelta(days=int(raw))
+        return None
+    try:
+        return pd.to_datetime(str(raw).strip(), dayfirst=False).date()
+    except (ValueError, TypeError):
+        return None
+
+
 def parse_system_extract(file_bytes: bytes) -> dict:
     """
     Parse the accounting-system AP extract (any vendor — the export is the
     same GL/voucher layout regardless of who the invoices belong to).
-    Returns { invoice_no: {"total", "costctr", "paid", "payment_date"} }.
+    Returns { invoice_no: {"total", "costctr", "paid", "payment_date",
+    "invoice_date", "payment_no", "vendor_ref"} }.
     An invoice can span several GL allocation lines (same invoice #, same
     total, different account/cost-centre) — those are collapsed into one
     record; a payment on ANY of its lines marks the invoice as paid.
@@ -2694,6 +2744,9 @@ def parse_system_extract(file_bytes: bytes) -> dict:
     c_cc    = col("costctr")
     c_pay   = col("paymentno")
     c_paydt = col("paymentdate")
+    c_invdt = col("invoicedate")
+    c_payno = c_pay
+    c_narr  = col("narrative")
     if c_inv is None or c_total is None:
         return {}
 
@@ -2712,12 +2765,17 @@ def parse_system_extract(file_bytes: bytes) -> dict:
                 "costctr":      row[c_cc] if c_cc is not None and pd.notna(row[c_cc]) else None,
                 "paid":         False,
                 "payment_date": None,
+                "payment_no":   None,
+                "invoice_date": _recon_to_date(row[c_invdt]) if c_invdt is not None else None,
+                "vendor_ref":   (str(row[c_narr]).strip()
+                                 if c_narr is not None and pd.notna(row[c_narr]) else None),
             }
             records[inv_no] = rec
         if paid:
             rec["paid"] = True
+            rec["payment_no"] = str(row[c_payno]).strip()
             if c_paydt is not None and pd.notna(row[c_paydt]):
-                rec["payment_date"] = row[c_paydt]
+                rec["payment_date"] = _recon_to_date(row[c_paydt])
     return records
 
 
@@ -2831,6 +2889,53 @@ def reconcile_statement(statement: list, system: dict, extraction: dict, check_p
     return buckets
 
 
+def find_system_not_on_statement(statement: list, system: dict,
+                                 period_start: "date | None", period_end: "date | None") -> list:
+    """
+    The reverse check of reconcile_statement: invoices registered in the
+    system that the vendor's statement does NOT show.
+    The system extract usually carries history from earlier periods too
+    (invoices already paid and therefore — rightly — gone from the aging
+    statement), so only invoices that should still have been open on the
+    statement are reported:
+      - invoice date within [period_start, period_end] (the statement's own
+        date range: by default its oldest invoice up to its as-of date);
+        invoices dated after the as-of date belong to the next statement;
+      - and not paid on or before period_end (an invoice paid after the
+        as-of date was still open on it, so it counts).
+    A bound left as None is not applied.
+    """
+    on_statement = {str(r["invoice_no"]) for r in statement}
+    out = []
+    for inv_no, rec in system.items():
+        if inv_no in on_statement:
+            continue
+        inv_date = rec.get("invoice_date")
+        if inv_date is not None:
+            if period_start is not None and inv_date < period_start:
+                continue
+            if period_end is not None and inv_date > period_end:
+                continue
+        if rec.get("paid"):
+            pay_date = rec.get("payment_date")
+            # Paid with no known date, or settled by the as-of date: cleared.
+            if pay_date is None or period_end is None or pay_date <= period_end:
+                continue
+        out.append({
+            "invoice_no":   inv_no,
+            "invoice_date": inv_date,
+            "system_total": rec.get("total"),
+            "amount":       rec.get("total"),
+            "costctr":      rec.get("costctr"),
+            "paid":         rec.get("paid"),
+            "payment_no":   rec.get("payment_no"),
+            "payment_date": rec.get("payment_date"),
+            "vendor_ref":   rec.get("vendor_ref"),
+        })
+    out.sort(key=lambda r: (r["invoice_date"] or date.min, r["invoice_no"]))
+    return out
+
+
 def build_recon_summary_rows(buckets: dict, statement_total: float, check_po: bool = True) -> list:
     """
     Build the reconciliation summary as a flat, hierarchical list of
@@ -2880,6 +2985,11 @@ def build_recon_summary_rows(buckets: dict, statement_total: float, check_po: bo
     ]
     if check_po:
         rows.append(("  PO Mismatch", len(po_mism), amt(po_mism)))
+    sys_only = buckets.get("system_not_on_statement")
+    if sys_only is not None:
+        # Not part of the statement total / Reconciliation Check — these are
+        # system lines the vendor doesn't show at all.
+        rows.append(("  In System, Not on Statement", len(sys_only), amt(sys_only)))
     return rows
 
 
@@ -2895,6 +3005,10 @@ def make_recon_report(buckets: dict, statement_total: float, grand_total: "float
     ]
     if check_po:
         sheet_specs.append(("PO Mismatch", buckets["po_mismatch"]))
+    sys_only_cols = [
+        "invoice_no", "invoice_date", "system_total", "costctr", "paid",
+        "payment_no", "payment_date", "vendor_ref",
+    ]
     cols = [
         "invoice_no", "type", "invoice_date", "po_ref", "amount", "day",
         "registered", "system_total", "costctr", "paid", "payment_date",
@@ -2926,6 +3040,17 @@ def make_recon_report(buckets: dict, statement_total: float, grand_total: "float
             else:
                 df = pd.DataFrame(columns=cols)
             df.to_excel(writer, sheet_name=label[:31], index=False)
+        if "system_not_on_statement" in buckets:
+            rows = buckets["system_not_on_statement"]
+            df = pd.DataFrame(rows, columns=sys_only_cols) if rows else pd.DataFrame(columns=sys_only_cols)
+            df = df[sys_only_cols]
+            start, end = buckets.get("statement_period") or (None, None)
+            df.to_excel(writer, sheet_name="In System Not on Statement", index=False, startrow=2)
+            ws = writer.sheets["In System Not on Statement"]
+            ws.cell(row=1, column=1, value=(
+                "Registered in the system, missing from the statement — invoice date "
+                f"{start or 'any'} to {end or 'any'}, open on the statement date."
+            ))
     buf.seek(0)
     return buf.read()
 
@@ -5350,6 +5475,27 @@ if active_module == "recon":
             key=f"recon_extraction_{st.session_state.recon_upload_key}",
         )
 
+    st.markdown("**3️⃣ Statement period** — for the *In System, Not on Statement* check")
+    col_p1, col_p2 = st.columns(2)
+    with col_p1:
+        recon_period_start = st.date_input(
+            "From (invoice date)", value=None, format="YYYY-MM-DD",
+            key=f"recon_period_start_{st.session_state.recon_upload_key}",
+        )
+    with col_p2:
+        recon_period_end = st.date_input(
+            "To — statement date", value=None, format="YYYY-MM-DD",
+            key=f"recon_period_end_{st.session_state.recon_upload_key}",
+        )
+    st.caption(
+        "Leave empty to use the statement's own dates: from its **oldest invoice** to its "
+        "**as-of date** (the 'Date :' in the header, or the latest invoice date if the "
+        "statement doesn't print one). System invoices dated in that range that are not "
+        "on the statement and were still open on the statement date are listed; older "
+        "periods, invoices after the statement date and invoices already paid by then "
+        "are left out."
+    )
+
     col_run, col_clear = st.columns([1, 5])
     with col_run:
         do_recon = st.button(
@@ -5370,8 +5516,12 @@ if active_module == "recon":
             statement = []
             grand_total = 0.0
             grand_total_complete = True
+            statement_dates = []
             for f in recon_statement_files:
-                file_records, file_grand_total = vendor_cfg["parse_statement"](f.name, f.read())
+                parsed = vendor_cfg["parse_statement"](f.name, f.read())
+                file_records, file_grand_total = parsed[0], parsed[1]
+                if len(parsed) > 2 and parsed[2] is not None:
+                    statement_dates.append(parsed[2])
                 statement.extend(file_records)
                 if file_grand_total is None:
                     grand_total_complete = False
@@ -5387,6 +5537,16 @@ if active_module == "recon":
                 st.error("Could not find any invoice lines in the statement(s). Check the file format.")
             else:
                 buckets = reconcile_statement(statement, system, extraction, check_po)
+                inv_dates = [r["invoice_date"] for r in statement if r.get("invoice_date")]
+                period_start = recon_period_start or (min(inv_dates) if inv_dates else None)
+                period_end = recon_period_end or (
+                    max(statement_dates) if statement_dates
+                    else (max(inv_dates) if inv_dates else None)
+                )
+                buckets["statement_period"] = (period_start, period_end)
+                buckets["system_not_on_statement"] = find_system_not_on_statement(
+                    statement, system, period_start, period_end
+                )
                 statement_total = sum((r.get("amount") or 0) for r in statement)
                 st.session_state.recon_results = buckets
                 st.session_state.recon_statement_total = statement_total
@@ -5431,6 +5591,36 @@ if active_module == "recon":
             columns=["Category", "Invoice Count", "Amount (CAD)"],
         )
         st.dataframe(summary_df, use_container_width=True, hide_index=True)
+
+        sys_only = buckets.get("system_not_on_statement")
+        if sys_only is not None:
+            p_start, p_end = buckets.get("statement_period") or (None, None)
+            fmt_d = lambda d: d.strftime("%Y-%m-%d") if d else "—"
+            st.markdown(
+                f"**🔎 In System, Not on Statement** — invoice date "
+                f"{fmt_d(p_start)} → {fmt_d(p_end)}, still open on the statement date"
+            )
+            if sys_only:
+                st.warning(
+                    f"{len(sys_only)} invoice(s) registered in the system for "
+                    f"**CAD {sum((r.get('amount') or 0) for r in sys_only):,.2f}** "
+                    "are not on the vendor's statement — check for duplicates, "
+                    "wrong invoice numbers or invoices the vendor hasn't posted."
+                )
+                st.dataframe(
+                    pd.DataFrame([{
+                        "Invoice": r["invoice_no"],
+                        "Invoice date": fmt_d(r["invoice_date"]),
+                        "System total": r["system_total"],
+                        "Cost ctr": r["costctr"],
+                        "Paid": "Yes" if r["paid"] else "No",
+                        "Payment date": fmt_d(r["payment_date"]),
+                        "Vendor ref": r["vendor_ref"] or "",
+                    } for r in sys_only]),
+                    use_container_width=True, hide_index=True,
+                )
+            else:
+                st.success("Every open system invoice in the statement period is on the statement.")
 
         st.download_button(
             "⬇️ Download Reconciliation Report (Excel)",
